@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -110,6 +111,57 @@ class HedgeEngine:
 
     # ================ 启动 ================
 
+    def _seed_rolling(self) -> None:
+        """用历史基差 bar 预热滚动窗口，避免 50 小时冷启动。
+
+        数据格式与 data/basis_15m_clean.json 一致：[{"t": ts, "b": s_signal}, ...]，
+        b 的单位与实时 quote.s_signal 相同（USD/盎司）。只取当前 bar 之前的 bar，
+        避免与实时聚合的 bar 重叠。
+        """
+        seed_path = self.cfg.signal.seed_path
+        warmup_hours = self.cfg.signal.window_bars * self.cfg.signal.bar_seconds // 3600
+        if not seed_path:
+            log.info("未配置信号历史数据，指标窗口从零开始（约需 %d 小时预热）", warmup_hours)
+            return
+        p = self.cfg.abspath(seed_path)
+        if not p.exists():
+            log.warning("信号预热文件不存在: %s，窗口从零开始", p)
+            return
+        try:
+            import json
+
+            rows = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as e:
+            log.warning("信号预热文件解析失败: %s", e)
+            return
+
+        bar_sec = self.cfg.signal.bar_seconds
+        cutoff = now_ts() // bar_sec * bar_sec
+        vals: list[tuple[int, float]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            t, b = r.get("t"), r.get("b")
+            if t is None or b is None or t >= cutoff:
+                continue
+            if isinstance(b, (int, float)) and math.isfinite(float(b)):
+                vals.append((int(t), float(b)))
+        if not vals:
+            log.warning("信号预热文件无可用数据，窗口从零开始")
+            return
+        vals.sort(key=lambda x: x[0])
+        taken = vals[-self.cfg.signal.window_bars:]
+        for _, b in taken:
+            self.rolling.add(b)
+        log.info(
+            "指标预热：加载 %d 根历史 bar（%s ~ %s UTC），窗口 %d/%d",
+            len(taken),
+            time.strftime("%m-%d %H:%M", time.gmtime(taken[0][0])),
+            time.strftime("%m-%d %H:%M", time.gmtime(taken[-1][0])),
+            len(self.rolling),
+            self.cfg.signal.window_bars,
+        )
+
     def start(self) -> bool:
         log.info("=== 启动 XAU 对冲引擎（mode=%s）===", self.cfg.mode)
 
@@ -144,6 +196,7 @@ class HedgeEngine:
         )
 
         self.funding.update_schedule(self.gate_spec)
+        self._seed_rolling()
         self.executor = Executor(
             self.cfg, self.gate, self.mt5, self.storage,
             self.gate_spec, self.mt5_spec, self.funding, self.notifier,

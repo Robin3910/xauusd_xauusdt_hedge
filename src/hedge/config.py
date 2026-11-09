@@ -70,6 +70,8 @@ class SignalConfig(BaseModel):
     k_dev: float = 0.0
     s_exec_min: float = 0.0
     allow_short_only: bool = True
+    # 指标预热：启动时用历史基差 bar 灌满滚动窗口（空字符串 = 不预热）
+    seed_path: str = "data/basis_15m_clean.json"
 
     @model_validator(mode="after")
     def _check(self) -> "SignalConfig":

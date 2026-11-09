@@ -137,12 +137,14 @@ class Storage:
     def update_position(self, **fields: Any) -> None:
         if not fields:
             return
-        cols = ", ".join(f"{k} = ?" for k in fields)
+        col_names = ", ".join(fields.keys())
+        placeholders = ", ".join("?" * len(fields))
+        set_clause = ", ".join(f"{k} = excluded.{k}" for k in fields)
         vals = list(fields.values())
         with self._lock:
             self._conn.execute(
-                f"INSERT INTO positions (id, {cols}) VALUES (1, {', '.join('?' * len(fields))}) "
-                f"ON CONFLICT(id) DO UPDATE SET {cols}",
+                f"INSERT INTO positions (id, {col_names}) VALUES (1, {placeholders}) "
+                f"ON CONFLICT(id) DO UPDATE SET {set_clause}",
                 vals,
             )
             self._conn.commit()

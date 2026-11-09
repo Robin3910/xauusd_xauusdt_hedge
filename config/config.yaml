@@ -9,7 +9,7 @@ mode: paper           # live | paper  (paper = 只记意图不发单)
 
 # ---------------- 交易所 ----------------
 mt5:
-  terminal_path: "D:\\tmgm\\terminal64.exe"   # VPS 上需改成实际路径
+  terminal_path: "C:\\mt5_3\\terminal64.exe"   # VPS 上需改成实际路径
   symbol: "XAUUSD"                            # 注意大写！实测小写 xauusd 返回 None
   login: null                                 # null = 用终端已登录的账号
   password: null
@@ -53,6 +53,8 @@ signal:
   # 滚动窗口：15 分钟 bar 数。200 bar = 50 小时
   window_bars: 200
   bar_seconds: 900
+  # 指标预热：启动时用历史基差 bar 灌满滚动窗口（空字符串 = 不预热，需等 50 小时）
+  seed_path: "data/basis_15m_clean.json"
   # z-score 阈值
   k_z: 2.0
   # 绝对偏离下限 (USD/盎司)。0 = 暂不启用

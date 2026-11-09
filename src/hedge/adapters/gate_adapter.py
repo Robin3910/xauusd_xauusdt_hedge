@@ -1,7 +1,7 @@
 """Gate 适配器：签名、行情、限价下单、持仓、资金费率。
 
 要点：
-- Gate API v4 签名：HMAC-SHA512(method + path + query_string + body)，headers KEY/Timestamp/SIGN
+- Gate API v4 签名：HMAC-SHA512(Method\nURL\nQuery\nHexEncode(SHA512(body))\nTimestamp)，headers KEY/Timestamp/SIGN
 - size 必须整数（XAU_USDT enable_decimal=false），负数开空
 - from/to/limit 不能同时给；资金费率 from 不得早于 180 天
 - 手续费：maker -0.0075%（返佣），taker +0.075% → 必须用限价单
@@ -151,8 +151,11 @@ class GateAdapter:
     # ---------------- 签名与请求 ----------------
 
     def _sign(self, method: str, path: str, query: str, body: str) -> dict[str, str]:
+        # Gate API v4 签名串：Method\nURL\nQuery\nHexEncode(SHA512(body))\nTimestamp
+        # URL 需含 /api/v4 前缀（官方文档示例已按此实现验证）
         ts = str(int(time.time()))
-        payload = f"{method}\n{path}\n{query}\n{ts}\n{body}"
+        body_hash = hashlib.sha512(body.encode("utf-8")).hexdigest()
+        payload = f"{method}\n/api/v4{path}\n{query}\n{body_hash}\n{ts}"
         mac = hmac.new(
             self.cfg.api_secret.encode("utf-8"),
             payload.encode("utf-8"),
@@ -312,10 +315,10 @@ class GateAdapter:
         return out
 
     def set_leverage(self, leverage: float) -> bool:
-        """设置合约杠杆（单仓模式）。"""
+        """设置合约杠杆（单仓模式）。Gate v4 规定 leverage 是 query 参数而非 body。"""
         path = f"/futures/{self.cfg.settle}/positions/{self.cfg.contract}/leverage"
         try:
-            self._request("POST", path, body={"leverage": str(leverage)})
+            self._request("POST", path, params={"leverage": str(leverage)})
             return True
         except GateError as e:
             log.warning("设置杠杆失败(可能已是目标值): %s", e)

@@ -1,0 +1,144 @@
+# ============================================================
+# XAU_USDT / XAUUSD 对冲套利系统 —— 主配置
+# 文档: docs/设计方案.md v1.2
+# 密钥: config/secrets.env（不要提交到 git）
+# ============================================================
+
+mode: paper           # live | paper  (paper = 只记意图不发单)
+                        # 上实盘前改成 live，或用命令行 --mode live 覆盖
+
+# ---------------- 交易所 ----------------
+mt5:
+  terminal_path: "D:\\tmgm\\terminal64.exe"   # VPS 上需改成实际路径
+  symbol: "XAUUSD"                            # 注意大写！实测小写 xauusd 返回 None
+  login: null                                 # null = 用终端已登录的账号
+  password: null
+  server: null
+  timeout_ms: 60000
+  magic: 20261109
+  # 免息账号校验：运行时读取 swap_long，若不为 0 则告警（不阻断）
+  expect_swap_long: 0.0
+  swap_tolerance: 0.001
+
+gate:
+  settle: "usdt"
+  contract: "XAU_USDT"
+  base_url: "https://api.gateio.ws/api/v4"
+  # 签名密钥从 secrets.env 读取: GATE_API_KEY / GATE_API_SECRET
+  timeout_s: 15
+  recv_window: 5
+  # 重试
+  max_retries: 3
+  retry_backoff_s: 0.8
+
+# ---------------- 仓位规模（动态） ----------------
+sizing:
+  # 硬上限：总名义（USD）。0 = 不限制
+  hard_cap_notional_usd: 20000
+  # 每盎司最小名义
+  min_oz: 1.0
+  # 分批份数上限
+  max_tranches: 5
+  # Gate 杠杆利用率（占账户权益比例）
+  gate_equity_util: 0.5
+  # Gate 杠杆（逐仓）。2~3x，不要用高杠杆
+  gate_leverage: 2
+  # MT5 free margin 利用率
+  mt5_margin_util: 0.5
+  # 额外保证金缓冲（对浮亏与点差扩大的安全垫）
+  margin_buffer: 0.3
+
+# ---------------- 入场信号（MA 偏离） ----------------
+signal:
+  # 滚动窗口：15 分钟 bar 数。200 bar = 50 小时
+  window_bars: 200
+  bar_seconds: 900
+  # z-score 阈值
+  k_z: 2.0
+  # 绝对偏离下限 (USD/盎司)。0 = 暂不启用
+  k_dev: 0.0
+  # 执行价差地板 (USD/盎司)。做空永续+做多现货时，S_exec 越高越有利
+  s_exec_min: 0.0
+  # 偏离方向：只允许做空永续 => 只接受 z > 0
+  allow_short_only: true
+
+# ---------------- 出场 ----------------
+exit:
+  # 目标价差：S_exec 低于此值且浮盈>0 则止盈平仓
+  # 相对入场价差的目标回撤（USD/盎司）。0 = 不用
+  take_profit_usd: 0.0
+  # 目标 z-score：z 低于此值且浮盈>0 则平仓
+  take_profit_z: 0.5
+  # 最小净利润 (USD)，需覆盖双边成本
+  min_net_profit_usd: 0.5
+
+# ---------------- 资金费率 ----------------
+funding:
+  # 结算节点缓冲（秒）。平仓/建仓避开节点前后
+  buffer_s: 120
+  # 费率符号反转时的动作：none（仅告警，用户要求）
+  on_negative: none
+  # 连续负费率期数告警阈值
+  negative_streak_alert: 3
+  # 节点后延迟下单（秒），避开结算竞态
+  post_settlement_delay_s: 30
+
+# ---------------- 执行 ----------------
+execution:
+  # 挂单超时未成交则撤单（秒）
+  limit_ttl_s: 60
+  # 份间间隔（秒）
+  tranche_interval_s: 60
+  # Gate 挂单价格偏移 tick 数（挂更差一档以提高成交率）
+  # 负数 = 挂比当前 bid 更差（更容易成交）；正数 = 挂更好（可能不成交）
+  entry_offset_ticks: 0
+  exit_offset_ticks: 1
+  # 是否允许用市价单（强烈建议 false：taker 成本 6.27 USD/盎司 > 日内波动 std）
+  allow_market_order: false
+  # 追价上限：挂单超过此价格偏移仍未成交则放弃
+  max_chase_ticks: 5
+  # 单腿裸露上限（占总名义比例）
+  max_leg_exposure_ratio: 0.05
+
+# ---------------- 风控 ----------------
+risk:
+  # 每日最大开仓次数（防程序 bug 重复开仓）
+  max_daily_entries: 5
+  # 行情陈旧阈值（秒）：任一腿 tick 超时则冻结开仓
+  stale_tick_s: 5
+  # Gate 维持保证金率下限倍数（相对当前值）
+  maintenance_margin_mult: 1.5
+  # MT5 free margin 额外预留比例
+  mt5_free_margin_buffer: 0.3
+  # kill switch 文件（存在则只平不开）
+  kill_switch_file: "STOP"
+
+# ---------------- 运行时 ----------------
+runtime:
+  # 主循环间隔（秒）
+  loop_interval_s: 1.0
+  # MT5 行情采集间隔
+  mt5_poll_s: 1.0
+  # Gate 行情采集间隔
+  gate_poll_s: 1.0
+  # Gate 资金费率轮询间隔
+  funding_poll_s: 60
+  # 对账间隔
+  recon_interval_s: 30
+  # 报价对齐容差（秒）：MT5 tick 与 Gate tick 时间戳最大允许偏差
+  quote_align_tolerance_s: 2
+  # SQLite 路径
+  db_path: "data/state.db"
+  # 价差样本落盘路径
+  spread_path: "data/spread_1m.parquet"
+  log_dir: "logs"
+  log_level: "INFO"
+
+# ---------------- 告警 ----------------
+notify:
+  wecom_webhook: ""     # 留空则从 secrets.env 的 WECOM_WEBHOOK 读取
+  enabled: true
+  # 同一事件去重间隔（秒）
+  dedup_s: 300
+  # 日报时间（本地时间 HH:MM）
+  daily_report_hhmm: "09:00"

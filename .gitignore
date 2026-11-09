@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+config/secrets.env
+data/state.db
+data/state.db-*
+data/spread_1m.parquet
+logs/
+*.log
+.vscode/
+.idea/
+*.out
+*.err
+STOP

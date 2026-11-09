@@ -1,0 +1,7 @@
+MetaTrader5==5.0.6231
+requests>=2.31
+pydantic>=2.5
+PyYAML>=6.0
+pandas>=2.0
+pyarrow>=14.0
+pytest>=8.0

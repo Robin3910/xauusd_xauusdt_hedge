@@ -1,0 +1,243 @@
+"""配置模型：加载 config.yaml + secrets.env，做启动前校验。
+
+设计要点：
+- 全部时间处理显式带 UTC 时区
+- 启动即校验关键参数，避免带着错误配置上实盘
+- secrets 优先级高于 yaml（yaml 里不写真实密钥）
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = ROOT / "config" / "config.yaml"
+DEFAULT_SECRETS = ROOT / "config" / "secrets.env"
+
+
+class MT5Config(BaseModel):
+    terminal_path: str = ""
+    symbol: str = "XAUUSD"
+    login: int | None = None
+    password: str | None = None
+    server: str | None = None
+    timeout_ms: int = 60_000
+    magic: int = 20261109
+    expect_swap_long: float = 0.0
+    swap_tolerance: float = 0.001
+
+    @field_validator("symbol")
+    @classmethod
+    def _upper(cls, v: str) -> str:
+        # MT5 symbol 大小写敏感，统一大写（实测小写 xauusd 返回 None）
+        return v.upper()
+
+
+class GateConfig(BaseModel):
+    settle: str = "usdt"
+    contract: str = "XAU_USDT"
+    base_url: str = "https://api.gateio.ws/api/v4"
+    api_key: str = ""
+    api_secret: str = ""
+    timeout_s: float = 15.0
+    recv_window: int = 5
+    max_retries: int = 3
+    retry_backoff_s: float = 0.8
+
+    @property
+    def has_credentials(self) -> bool:
+        return bool(self.api_key and self.api_secret)
+
+
+class SizingConfig(BaseModel):
+    hard_cap_notional_usd: float = 20_000
+    min_oz: float = 1.0
+    max_tranches: int = 5
+    gate_equity_util: float = 0.5
+    gate_leverage: float = 2.0
+    mt5_margin_util: float = 0.5
+    margin_buffer: float = 0.3
+
+
+class SignalConfig(BaseModel):
+    window_bars: int = 200
+    bar_seconds: int = 900
+    k_z: float = 2.0
+    k_dev: float = 0.0
+    s_exec_min: float = 0.0
+    allow_short_only: bool = True
+
+    @model_validator(mode="after")
+    def _check(self) -> "SignalConfig":
+        if self.window_bars < 20:
+            raise ValueError("signal.window_bars 至少 20，否则 MA 噪声过大")
+        if self.k_z <= 0:
+            raise ValueError("signal.k_z 必须为正")
+        return self
+
+
+class ExitConfig(BaseModel):
+    take_profit_usd: float = 0.0
+    take_profit_z: float = 0.5
+    min_net_profit_usd: float = 0.5
+
+
+class FundingConfig(BaseModel):
+    buffer_s: int = 120
+    on_negative: str = "none"
+    negative_streak_alert: int = 3
+    post_settlement_delay_s: int = 30
+
+    @field_validator("on_negative")
+    @classmethod
+    def _check(cls, v: str) -> str:
+        if v not in ("none", "reduce", "close"):
+            raise ValueError("funding.on_negative 只能是 none/reduce/close")
+        return v
+
+
+class ExecutionConfig(BaseModel):
+    limit_ttl_s: int = 60
+    tranche_interval_s: int = 60
+    entry_offset_ticks: int = 0
+    exit_offset_ticks: int = 1
+    allow_market_order: bool = False
+    max_chase_ticks: int = 5
+    max_leg_exposure_ratio: float = 0.05
+
+
+class RiskConfig(BaseModel):
+    max_daily_entries: int = 5
+    stale_tick_s: float = 5.0
+    maintenance_margin_mult: float = 1.5
+    mt5_free_margin_buffer: float = 0.3
+    kill_switch_file: str = "STOP"
+
+
+class RuntimeConfig(BaseModel):
+    loop_interval_s: float = 1.0
+    mt5_poll_s: float = 1.0
+    gate_poll_s: float = 1.0
+    funding_poll_s: float = 60.0
+    recon_interval_s: float = 30.0
+    quote_align_tolerance_s: float = 2.0
+    db_path: str = "data/state.db"
+    spread_path: str = "data/spread_1m.parquet"
+    log_dir: str = "logs"
+    log_level: str = "INFO"
+
+
+class NotifyConfig(BaseModel):
+    wecom_webhook: str = ""
+    enabled: bool = True
+    dedup_s: int = 300
+    daily_report_hhmm: str = "09:00"
+
+
+class AppConfig(BaseModel):
+    mode: str = "paper"
+    mt5: MT5Config = Field(default_factory=MT5Config)
+    gate: GateConfig = Field(default_factory=GateConfig)
+    sizing: SizingConfig = Field(default_factory=SizingConfig)
+    signal: SignalConfig = Field(default_factory=SignalConfig)
+    exit: ExitConfig = Field(default_factory=ExitConfig)
+    funding: FundingConfig = Field(default_factory=FundingConfig)
+    execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
+    risk: RiskConfig = Field(default_factory=RiskConfig)
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    notify: NotifyConfig = Field(default_factory=NotifyConfig)
+
+    @property
+    def is_live(self) -> bool:
+        return self.mode.lower() == "live"
+
+    @property
+    def root(self) -> Path:
+        return ROOT
+
+    def abspath(self, rel: str) -> Path:
+        p = Path(rel)
+        return p if p.is_absolute() else ROOT / p
+
+
+def _load_secrets(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    out: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config(
+    config_path: Path | str = DEFAULT_CONFIG,
+    secrets_path: Path | str = DEFAULT_SECRETS,
+    mode_override: str | None = None,
+) -> AppConfig:
+    """加载配置。mode_override 优先级最高（命令行 --mode live）。"""
+    cfg_path = Path(config_path)
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    secrets = _load_secrets(Path(secrets_path))
+
+    # secrets 覆盖 yaml
+    raw.setdefault("gate", {})
+    raw["gate"]["api_key"] = secrets.get("GATE_API_KEY", raw["gate"].get("api_key", ""))
+    raw["gate"]["api_secret"] = secrets.get("GATE_API_SECRET", raw["gate"].get("api_secret", ""))
+    raw.setdefault("mt5", {})
+    for key, env in (("login", "MT5_LOGIN"), ("password", "MT5_PASSWORD"), ("server", "MT5_SERVER")):
+        val = secrets.get(env)
+        if val:
+            raw["mt5"][key] = int(val) if key == "login" else val
+    raw.setdefault("notify", {})
+    raw["notify"]["wecom_webhook"] = secrets.get(
+        "WECOM_WEBHOOK", raw["notify"].get("wecom_webhook", "")
+    )
+
+    if mode_override:
+        raw["mode"] = mode_override
+
+    cfg = AppConfig(**raw)
+    _validate(cfg)
+    return cfg
+
+
+def _validate(cfg: AppConfig) -> None:
+    if cfg.mode not in ("live", "paper"):
+        raise ValueError(f"mode 只能是 live/paper，当前 {cfg.mode!r}")
+    if cfg.is_live:
+        if not cfg.gate.has_credentials:
+            raise ValueError("live 模式必须提供 Gate API key/secret（config/secrets.env）")
+        if not cfg.notify.wecom_webhook:
+            # 告警缺失不应阻断交易，但必须在启动日志里明确警告
+            pass
+    if cfg.sizing.gate_leverage > 5:
+        raise ValueError(
+            "gate_leverage 过高：100x 杠杆下基差走阔几乎必爆仓，本策略建议逐仓 2~3x"
+        )
+    if cfg.sizing.gate_leverage < 1:
+        raise ValueError("gate_leverage 必须 >= 1")
+    if cfg.execution.allow_market_order:
+        # 不阻断，但明确警告已在 engine 启动日志中打印
+        pass
+
+
+def default_config_path() -> Path:
+    return DEFAULT_CONFIG

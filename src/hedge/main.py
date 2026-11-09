@@ -1,0 +1,107 @@
+"""程序入口。
+
+用法：
+    python -m hedge.main --mode live
+    python -m hedge.main --mode paper
+    python -m hedge.main --mode live --config config/config.yaml
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import signal
+import sys
+from pathlib import Path
+
+# Windows 控制台默认 GBK -> 强制 UTF-8，避免中文/符号输出崩溃
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# 保证 src 可导入
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hedge.adapters.gate_adapter import GateAdapter  # noqa: E402
+from hedge.adapters.mt5_adapter import Mt5Adapter  # noqa: E402
+from hedge.config import load_config  # noqa: E402
+from hedge.engine import HedgeEngine  # noqa: E402
+from hedge.monitor import Notifier  # noqa: E402
+from hedge.storage import Storage  # noqa: E402
+
+
+def setup_logging(log_dir: str, level: str) -> None:
+    log_path = Path(log_dir)
+    log_path.mkdir(parents=True, exist_ok=True)
+    fmt = "%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s"
+    handlers: list[logging.Handler] = [
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(log_path / "hedge.log", encoding="utf-8"),
+    ]
+    logging.basicConfig(level=getattr(logging, level.upper(), logging.INFO),
+                        format=fmt, handlers=handlers, force=True)
+    # 降低第三方日志噪音
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="XAU_USDT/XAUUSD 对冲套利")
+    ap.add_argument("--mode", choices=["live", "paper"], default=None, help="覆盖配置里的 mode")
+    ap.add_argument("--config", default="config/config.yaml")
+    ap.add_argument("--secrets", default="config/secrets.env")
+    ap.add_argument("--test-notify", action="store_true", help="只测试企业微信 webhook")
+    ap.add_argument("--check", action="store_true", help="只做初始化检查，不进主循环")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config, args.secrets, mode_override=args.mode)
+    setup_logging(cfg.runtime.log_dir, cfg.runtime.log_level)
+    log = logging.getLogger("main")
+
+    if cfg.execution.allow_market_order:
+        log.warning(
+            "⚠ allow_market_order=true：taker 成本 6.27 USD/盎司 > 日内基差波动 std 3.2，"
+            "使用市价单是负期望。建议保持 false。"
+        )
+
+    notifier = Notifier(cfg)
+    if args.test_notify:
+        ok = notifier.test()
+        print("企业微信 webhook 测试:", "成功" if ok else "失败")
+        return 0 if ok else 1
+
+    mt5 = Mt5Adapter(cfg.mt5)
+    gate = GateAdapter(cfg.gate)
+    storage = Storage(cfg.abspath(cfg.runtime.db_path))
+
+    engine = HedgeEngine(cfg, mt5, gate, storage, notifier)
+    if not engine.start():
+        log.error("启动失败")
+        storage.close()
+        return 1
+
+    if args.check:
+        log.info("--check 模式：初始化成功，退出")
+        engine.stop()
+        storage.close()
+        return 0
+
+    def handle_signal(signum, frame):
+        log.info("收到信号 %s，准备退出", signum)
+        engine.stop()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        engine.run_forever()
+    finally:
+        engine.stop()
+        storage.close()
+        log.info("已退出")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

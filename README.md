@@ -1,0 +1,2 @@
+# xauusd_xauusdt_hedge
+xauusd_xauusdt_hedge

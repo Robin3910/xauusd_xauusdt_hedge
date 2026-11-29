@@ -18,8 +18,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from .adapters.gate_adapter import GateAdapter, GateContractSpec, GateError
-from .adapters.mt5_adapter import Mt5Adapter, Mt5Spec
+from .adapters.gate_adapter import GateAccount, GateAdapter, GateContractSpec, GateError
+from .adapters.mt5_adapter import Mt5Account, Mt5Adapter, Mt5Spec
 from .clock import now_ts
 from .executor import Executor
 from .funding import FundingManager
@@ -206,8 +206,11 @@ class HedgeEngine:
             self.gate_spec.quanto_multiplier, self.notifier,
         )
 
-        # 设置 Gate 杠杆
-        self.gate.set_leverage(self.cfg.sizing.gate_leverage)
+        # 设置 Gate 杠杆（cross = 全仓：leverage=0 + cross_leverage_limit）
+        self.gate.set_leverage(
+            self.cfg.sizing.gate_leverage,
+            cross=self.cfg.gate.margin_mode == "cross",
+        )
 
         # 恢复未确认订单
         pending = self.executor.recover_pending()
@@ -217,6 +220,16 @@ class HedgeEngine:
         # 初始对账
         res = self.reconciler.run()
         log.info("初始对账：%s", "一致" if res.ok else res.message)
+
+        # 恢复策略状态：重启前已有双边持仓则直接进入 HOLDING，
+        # 否则策略从 FLAT 起步会在下个信号重复建仓、且永远不走出场逻辑
+        local = self.storage.get_position()
+        gate_oz = float(local.get("gate_oz", 0.0))
+        mt5_oz = float(local.get("mt5_oz", 0.0))
+        if gate_oz > 0 and mt5_oz > 0:
+            self.strategy.on_position_opened()
+            log.info("检测到已有持仓 Gate %.2fOZ / MT5 %.2fOZ，策略状态恢复为 HOLDING",
+                     gate_oz, mt5_oz)
 
         # 启动采集线程
         self._spawn(self._mt5_loop, "mt5-poll")
@@ -414,19 +427,26 @@ class HedgeEngine:
         gate_oz = float(local.get("gate_oz", 0.0))
         mt5_oz = float(local.get("mt5_oz", 0.0))
         unrealized = 0.0
-        try:
-            for p in self.gate.get_positions():
-                if p.size < 0:
-                    # 空头：价格下跌则盈利
-                    unrealized += (quote.gate_mark - p.entry_price) * abs(p.size) * self.gate_spec.quanto_multiplier
-        except Exception:
-            pass
-        try:
-            for p in self.mt5.positions():
-                if p.volume > 0:
-                    unrealized += p.profit
-        except Exception:
-            pass
+        if not self.cfg.is_live:
+            # paper：虚拟持仓的浮盈 = (建仓价差 − 当前价差) × 对冲盎司（基差收窄即盈利）
+            oz = min(gate_oz, mt5_oz)
+            if oz > 0:
+                entry_s = float(local.get("avg_entry_s_signal", 0.0))
+                unrealized = (entry_s - quote.s_signal) * oz
+        else:
+            try:
+                for p in self.gate.get_positions():
+                    if p.size < 0:
+                        # 空头：价格下跌则盈利
+                        unrealized += (quote.gate_mark - p.entry_price) * abs(p.size) * self.gate_spec.quanto_multiplier
+            except Exception:
+                pass
+            try:
+                for p in self.mt5.positions():
+                    if p.volume > 0:
+                        unrealized += p.profit
+            except Exception:
+                pass
         return PositionView(
             gate_oz=gate_oz,
             mt5_oz=mt5_oz,
@@ -462,6 +482,26 @@ class HedgeEngine:
         except Exception:
             pass
 
+        # paper 模式资金 mock：真实账户无资金时也能走通仓位计算链路
+        if not self.cfg.is_live:
+            pc = self.cfg.paper
+            if pc.mock_gate_equity_usdt > 0:
+                gate_acct = GateAccount(
+                    total=pc.mock_gate_equity_usdt, unrealised_pnl=0.0,
+                    position_margin=0.0, order_margin=0.0,
+                    available=pc.mock_gate_equity_usdt, currency="USDT",
+                    in_dual_mode=False, enable_credit=False,
+                    position_initial_margin=0.0, maintenance_rate=0.005,
+                    raw=None,
+                )
+            if pc.mock_mt5_free_margin_usd > 0:
+                mt5_acct = Mt5Account(
+                    login=0, server="paper-mock", currency="USD",
+                    balance=pc.mock_mt5_free_margin_usd,
+                    equity=pc.mock_mt5_free_margin_usd, margin=0.0,
+                    margin_free=pc.mock_mt5_free_margin_usd, leverage=500,
+                )
+
         local = self.storage.get_position()
         cur_gate_oz = float(local.get("gate_oz", 0.0))
         cur_mt5_oz = float(local.get("mt5_oz", 0.0))
@@ -483,6 +523,7 @@ class HedgeEngine:
         sizing = compute_target_oz(
             gate_acct.equity, mt5_acct.margin_free, quote.mt5_mid,
             self.gate_spec, self.mt5_spec, self.cfg.sizing,
+            mt5_leverage=mt5_acct.leverage,
         )
         if not sizing.ok:
             log.info("仓位计算结果不可用：%s", sizing.reason)
@@ -565,6 +606,12 @@ class HedgeEngine:
             self.stats.tranches_opened += 1
             self.risk.note_entry()
 
+        if opened_oz <= 0:
+            # 一份都没开成：策略状态从 ARMED 回滚到 FLAT，否则永远卡死无法再入场
+            self.strategy.on_leg_failed("建仓失败：无腿成交")
+            log.info("建仓失败，策略状态回滚为 FLAT，等待下次信号")
+            return
+
         if opened_oz > 0:
             local = self.storage.get_position()
             prev_gate = float(local.get("gate_oz", 0.0))
@@ -592,7 +639,7 @@ class HedgeEngine:
                     "建仓完成",
                     f"新增 {opened_oz:.2f} OZ\n"
                     f"累计 Gate 空头 {prev_gate + opened_oz:.2f} OZ / MT5 多头 {prev_mt5 + opened_oz:.2f} OZ\n"
-                    f"成本估算：Gate maker 返佣为正，实际为净收益",
+                    f"成本估算：taker 手续费 0.075%×16% 返佣后 ≈ 0.012%，maker 0%",
                 )
 
     # ================ 平仓 ================

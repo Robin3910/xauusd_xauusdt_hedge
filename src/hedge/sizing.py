@@ -84,20 +84,27 @@ def compute_target_oz(
     gate_spec: GateContractSpec,
     mt5_spec: Mt5Spec,
     cfg,
+    mt5_leverage: int | None = None,
 ) -> SizingResult:
-    """计算目标总名义（盎司）。"""
-    # Gate 侧：权益 × 利用率 × (1 - 缓冲) / 杠杆 = 可承载名义
-    gate_budget = (
-        gate_equity
-        * cfg.gate_equity_util
-        * (1.0 - cfg.margin_buffer)
-        / max(cfg.gate_leverage, 1.0)
-    )
+    """计算目标总名义（盎司）。
+
+    Gate 侧：可用保证金 = 权益 × 利用率 × (1 - 缓冲)，可承载盎司 =
+    可用保证金 / 每盎司保证金（每盎司保证金 = 价格 / 杠杆）。
+    """
+    if price <= 0:
+        return SizingResult(0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, "价格无效")
+    # Gate 侧（isolated：每盎司保证金 = 价格/杠杆）
+    gate_margin_avail = gate_equity * cfg.gate_equity_util * (1.0 - cfg.margin_buffer)
+    gate_oz = gate_margin_avail * max(cfg.gate_leverage, 1.0) / price
+    # 实际杠杆上限：名义 ≤ 权益 × gate_max_actual_leverage（决定爆仓距离）
+    actual_lev_cap = getattr(cfg, "gate_max_actual_leverage", 0.0)
+    if actual_lev_cap > 0:
+        gate_oz = min(gate_oz, gate_equity * actual_lev_cap / price)
     # MT5 侧：free margin × 利用率 / 每盎司保证金 = 可承载盎司
-    m_per_oz = mt5_margin_per_oz(mt5_spec, price)
+    m_per_oz = mt5_margin_per_oz(mt5_spec, price, mt5_leverage)
     mt5_oz = (mt5_free_margin * cfg.mt5_margin_util) / m_per_oz if m_per_oz > 0 else 0.0
 
-    oz = min(gate_budget, mt5_oz)
+    oz = min(gate_oz, mt5_oz)
 
     # 硬上限
     if cfg.hard_cap_notional_usd > 0:

@@ -47,6 +47,26 @@ class GateConfig(BaseModel):
     recv_window: int = 5
     max_retries: int = 3
     retry_backoff_s: float = 0.8
+    # 保证金模式：cross（全仓，leverage=0 + cross_leverage_limit）| isolated（逐仓）
+    margin_mode: str = "cross"
+    # 手续费返佣比例（0~1）：对已支付的手续费（taker）返还的比例。
+    # has_maker_rebate=false 时 maker 费率按 0 计（无 maker 返佣）
+    fee_rebate_ratio: float = 0.0
+    has_maker_rebate: bool = False
+
+    @field_validator("margin_mode")
+    @classmethod
+    def _check_mode(cls, v: str) -> str:
+        if v not in ("cross", "isolated"):
+            raise ValueError("gate.margin_mode 只能是 cross/isolated")
+        return v
+
+    @field_validator("fee_rebate_ratio")
+    @classmethod
+    def _check_rebate(cls, v: float) -> float:
+        if not 0.0 <= v <= 1.0:
+            raise ValueError("gate.fee_rebate_ratio 必须在 0~1 之间")
+        return v
 
     @property
     def has_credentials(self) -> bool:
@@ -59,6 +79,9 @@ class SizingConfig(BaseModel):
     max_tranches: int = 5
     gate_equity_util: float = 0.5
     gate_leverage: float = 2.0
+    # 实际杠杆上限：Gate 名义仓位 / Gate 权益 不得超过此值。
+    # 高杠杆（100x）模式下这是真正的安全边界（决定爆仓距离）
+    gate_max_actual_leverage: float = 4.0
     mt5_margin_util: float = 0.5
     margin_buffer: float = 0.3
 
@@ -120,6 +143,11 @@ class RiskConfig(BaseModel):
     kill_switch_file: str = "STOP"
 
 
+class ReconConfig(BaseModel):
+    # live 模式下检测到本地无记录的系统挂单（text 以 t- 开头）时自动撤单
+    auto_cancel_orphan_orders: bool = True
+
+
 class RuntimeConfig(BaseModel):
     loop_interval_s: float = 1.0
     mt5_poll_s: float = 1.0
@@ -140,6 +168,12 @@ class NotifyConfig(BaseModel):
     daily_report_hhmm: str = "09:00"
 
 
+class PaperConfig(BaseModel):
+    # paper 模式 mock 资金（0 = 使用真实账户数据），用于在无资金时走通仓位计算链路
+    mock_gate_equity_usdt: float = 0.0
+    mock_mt5_free_margin_usd: float = 0.0
+
+
 class AppConfig(BaseModel):
     mode: str = "paper"
     mt5: MT5Config = Field(default_factory=MT5Config)
@@ -152,6 +186,8 @@ class AppConfig(BaseModel):
     risk: RiskConfig = Field(default_factory=RiskConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
+    paper: PaperConfig = Field(default_factory=PaperConfig)
+    recon: ReconConfig = Field(default_factory=ReconConfig)
 
     @property
     def is_live(self) -> bool:
@@ -230,15 +266,13 @@ def _validate(cfg: AppConfig) -> None:
         if not cfg.notify.wecom_webhook:
             # 告警缺失不应阻断交易，但必须在启动日志里明确警告
             pass
-    if cfg.sizing.gate_leverage > 5:
-        raise ValueError(
-            "gate_leverage 过高：100x 杠杆下基差走阔几乎必爆仓，本策略建议逐仓 2~3x"
-        )
     if cfg.sizing.gate_leverage < 1:
         raise ValueError("gate_leverage 必须 >= 1")
     if cfg.execution.allow_market_order:
         # 不阻断，但明确警告已在 engine 启动日志中打印
         pass
+    # 高杠杆（>5x）允许配置，但实际杠杆由 hard_cap_notional_usd 与账户权益决定。
+    # 安全前提：hard_cap / Gate 权益 ≤ 3~4（实际杠杆），启动时 engine 会打印警告。
 
 
 def default_config_path() -> Path:

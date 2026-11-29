@@ -80,8 +80,10 @@ def main() -> int:
           fatal=False)
     check(not cfg.execution.allow_market_order,
           "未启用市价单（maker 返佣是策略成立前提）", fatal=False)
-    check(cfg.sizing.gate_leverage <= 3,
-          f"Gate 杠杆 {cfg.sizing.gate_leverage}x 在安全范围 (建议 2~3x)")
+    check(cfg.sizing.gate_max_actual_leverage <= 25,
+          f"实际杠杆上限 {cfg.sizing.gate_max_actual_leverage}x"
+          f"（正常建议 ≤4x，小额实盘测试可放宽；大资金前务必调回）",
+          fatal=False)
     check(cfg.signal.k_z >= 1.5, f"k_z={cfg.signal.k_z} >= 1.5")
 
     # 2. MT5

@@ -72,6 +72,26 @@ class Executor:
 
     # ---------------- 工具 ----------------
 
+    def _gate_taker_fee(self) -> float:
+        """有效 taker 费率：返佣比例生效后的真实成本。"""
+        return self.gate_spec.taker_fee_rate * (1.0 - self.cfg.gate.fee_rebate_ratio)
+
+    def _record_gate_fee(self, oz: float, price: float, maker: bool, kind: str) -> None:
+        """把 Gate 腿的真实手续费记入 cost_ledger。
+
+        有 maker 返佣特权时 maker 费率为负（收入）；没有则按 0 计。
+        taker 按返佣比例折算。fee_paid 汇总进 PositionView，直接影响净浮盈。
+        """
+        if maker:
+            rate = self.gate_spec.maker_fee_rate if self.cfg.gate.has_maker_rebate else 0.0
+        else:
+            rate = self._gate_taker_fee()
+        amount = oz * price * rate
+        self.storage.add_cost(
+            now_ts(), kind, round(amount, 4),
+            f"{oz:.2f}oz@{price:.2f} {'maker' if maker else 'taker'}",
+        )
+
     def _gate_price(self, quote: Quote, side: str, offset_ticks: int) -> float:
         """挂单价格：side='short' 挂 bid 侧，side='long' 挂 ask 侧。
 
@@ -103,6 +123,10 @@ class Executor:
                 fill_price=price, order_id=f"paper-{uuid.uuid4().hex[:8]}",
             ) if tranche_id else None
             log.info("[PAPER] Gate 空单 %d 张 @ %.2f", contracts, price)
+            self._record_gate_fee(
+                contracts * self.gate_spec.quanto_multiplier, price, maker=True,
+                kind="gate_entry",
+            )
             return LegResult(True, True, price, order_id="paper")
 
         try:
@@ -127,6 +151,10 @@ class Executor:
             if cur.is_filled:
                 self.storage.update_tranche(tranche_id, status="filled", ack_ts=now_ts(),
                                             fill_price=cur.price) if tranche_id else None
+                self._record_gate_fee(
+                    contracts * self.gate_spec.quanto_multiplier, cur.price,
+                    maker=True, kind="gate_entry",
+                )
                 return LegResult(True, True, cur.price, order_id=order.id)
             if not cur.is_open:
                 log.info("Gate 订单 %s 状态 %s（未成交）", order.id, cur.status)
@@ -253,13 +281,16 @@ class Executor:
         return TrancheResult(True, oz, gate_leg=gate_res, mt5_leg=mt5_res)
 
     def _rollback_gate_short(self, contracts: int, ref_price: float) -> bool:
-        """回滚：市价平掉 Gate 空头腿。"""
+        """回滚：市价平掉 Gate 空头腿。taker 成本（返佣后）记入账本。"""
+        oz = contracts * self.gate_spec.quanto_multiplier
         if not self.is_live:
             log.info("[PAPER] 回滚 Gate 空单 %d 张", contracts)
+            self._record_gate_fee(oz, ref_price, maker=False, kind="gate_rollback")
             return True
         try:
             order = self.gate.place_market_long(contracts, text="rollback")
             log.info("回滚市价买单 %s %d 张", order.id, contracts)
+            self._record_gate_fee(oz, ref_price, maker=False, kind="gate_rollback")
             return True
         except GateError as e:
             log.error("回滚失败: %s", e)
@@ -302,6 +333,10 @@ class Executor:
         """平 Gate 空头腿。优先限价（maker 返佣）。"""
         if not self.is_live:
             log.info("[PAPER] 平 Gate 空单 %d 张", contracts)
+            self._record_gate_fee(
+                contracts * self.gate_spec.quanto_multiplier, quote.gate_ask,
+                maker=True, kind="gate_exit",
+            )
             return True
         # 平空 = 买入平仓。挂限价单在 ask 侧（能成交的最优价）
         price = round(quote.gate_ask, 2)
@@ -319,6 +354,10 @@ class Executor:
                 break
             if cur.is_filled:
                 log.info("Gate 平空成交 @ %.2f", cur.price)
+                self._record_gate_fee(
+                    contracts * self.gate_spec.quanto_multiplier, cur.price,
+                    maker=True, kind="gate_exit",
+                )
                 return True
             if not cur.is_open:
                 break
@@ -330,6 +369,10 @@ class Executor:
         try:
             order = self.gate.place_market_long(contracts, text="hedge_close")
             log.info("Gate 平空市价单 %s", order.id)
+            self._record_gate_fee(
+                contracts * self.gate_spec.quanto_multiplier, quote.gate_ask,
+                maker=False, kind="gate_exit_market",
+            )
             return True
         except GateError as e:
             log.error("Gate 平空市价失败: %s", e)

@@ -4,8 +4,7 @@
 # 密钥: config/secrets.env（不要提交到 git）
 # ============================================================
 
-mode: paper           # live | paper  (paper = 只记意图不发单)
-                        # 上实盘前改成 live，或用命令行 --mode live 覆盖
+mode: live            # live | paper  (paper = 只记意图不发单)
 
 # ---------------- 交易所 ----------------
 mt5:
@@ -24,6 +23,12 @@ gate:
   settle: "usdt"
   contract: "XAU_USDT"
   base_url: "https://api.gateio.ws/api/v4"
+  # 保证金模式：cross = 全仓（leverage=0 + cross_leverage_limit）
+  margin_mode: "cross"
+  # 手续费返佣比例（对已支付的 taker 手续费返还 84%）
+  fee_rebate_ratio: 0.84
+  # 是否享有 maker 负费率返佣（用户只有 84% 返佣特权，maker 按 0 计）
+  has_maker_rebate: false
   # 签名密钥从 secrets.env 读取: GATE_API_KEY / GATE_API_SECRET
   timeout_s: 15
   recv_window: 5
@@ -33,16 +38,20 @@ gate:
 
 # ---------------- 仓位规模（动态） ----------------
 sizing:
-  # 硬上限：总名义（USD）。0 = 不限制
-  hard_cap_notional_usd: 20000
+  # 硬上限：总名义（USD）。前期实盘测试：最多 1 盎司（金价 4500 以内都容纳得下）
+  hard_cap_notional_usd: 4500
   # 每盎司最小名义
   min_oz: 1.0
   # 分批份数上限
   max_tranches: 5
   # Gate 杠杆利用率（占账户权益比例）
   gate_equity_util: 0.5
-  # Gate 杠杆（逐仓）。2~3x，不要用高杠杆
-  gate_leverage: 2
+  # Gate 杠杆倍数（全仓模式下是 cross_leverage_limit）
+  gate_leverage: 100
+  # 实际杠杆上限：Gate 名义仓位 / Gate 权益。
+  # ⚠ 198 USDT 开 1 oz 的实际杠杆 ≈ 19.5x（爆仓距离 ≈ 4.6%）。
+  # 这是用户明确选择的小额测试风险敞口，上大资金前务必回到 ≤ 4
+  gate_max_actual_leverage: 20
   # MT5 free margin 利用率
   mt5_margin_util: 0.5
   # 额外保证金缓冲（对浮亏与点差扩大的安全垫）
@@ -115,6 +124,11 @@ risk:
   # kill switch 文件（存在则只平不开）
   kill_switch_file: "STOP"
 
+# ---------------- 对账 ----------------
+recon:
+  # live 模式下发现「本地无记录的系统挂单（text 以 t- 开头）」时自动撤单
+  auto_cancel_orphan_orders: true
+
 # ---------------- 运行时 ----------------
 runtime:
   # 主循环间隔（秒）
@@ -144,3 +158,10 @@ notify:
   dedup_s: 300
   # 日报时间（本地时间 HH:MM）
   daily_report_hhmm: "09:00"
+
+# ---------------- paper 模式 ----------------
+paper:
+  # mock 资金（0 = 用真实账户数据）。真实账户没入金时用于走通仓位计算链路，
+  # 不影响 live 模式。按真实保证金公式：6000 USDT 在 2x 下可承载 ~1 盎司。
+  mock_gate_equity_usdt: 6000
+  mock_mt5_free_margin_usd: 100

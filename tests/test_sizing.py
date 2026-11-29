@@ -75,10 +75,16 @@ class TestComputeTargetOz:
         assert r.actual_oz <= 100.0 / 4.12 * 0.5
 
     def test_bounded_by_gate(self, mt5_spec, gate_spec):
-        # MT5 资金无限 -> 受 Gate 限制
+        # MT5 资金无限 -> 受 Gate 限制（可用保证金 × 杠杆 / 价格）
         r = compute_target_oz(1000.0, 10_000_000.0, 4121.0, gate_spec, mt5_spec, self._Cfg)
-        gate_budget = 1000.0 * 0.5 * 0.7 / 2.0
-        assert r.oz <= gate_budget + 1e-9
+        gate_oz = 1000.0 * 0.5 * 0.7 * 2.0 / 4121.0
+        assert r.oz <= gate_oz + 1e-9
+
+    def test_gate_formula_is_margin_based(self, mt5_spec, gate_spec):
+        # 1000 USDT 权益在 2x 杠杆下只能承载 ~0.17 盎司（低于最小 1 盎司 -> 不可开仓）
+        r = compute_target_oz(1000.0, 10_000_000.0, 4121.0, gate_spec, mt5_spec, self._Cfg)
+        assert abs(r.oz - 1000.0 * 0.5 * 0.7 * 2.0 / 4121.0) < 1e-9
+        assert not r.ok
 
     def test_hard_cap_applies(self, mt5_spec, gate_spec):
         class Cfg(self._Cfg):

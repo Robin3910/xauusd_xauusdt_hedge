@@ -154,6 +154,14 @@ class Storage:
             self._conn.execute("DELETE FROM positions")
             self._conn.commit()
 
+    def known_order_ids(self) -> set[str]:
+        """本地 tranches 记录过的交易所订单 id（用于孤儿挂单检测）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT order_id FROM tranches WHERE order_id IS NOT NULL"
+            ).fetchall()
+        return {str(r["order_id"]) for r in rows}
+
     # ---------------- tranches ----------------
 
     def create_tranche(

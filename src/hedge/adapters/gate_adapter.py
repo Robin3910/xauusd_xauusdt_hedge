@@ -203,7 +203,8 @@ class GateAdapter:
                     continue
                 raise GateError(f"网络错误: {e}") from e
 
-            if resp.status_code == 200:
+            # Gate 下单成功返回 201 Created（其他接口 200）
+            if resp.status_code in (200, 201):
                 try:
                     return resp.json()
                 except ValueError as e:
@@ -314,17 +315,30 @@ class GateAdapter:
             )
         return out
 
-    def set_leverage(self, leverage: float) -> bool:
-        """设置合约杠杆（单仓模式）。Gate v4 规定 leverage 是 query 参数而非 body。"""
+    def set_leverage(self, leverage: float, cross: bool = False) -> bool:
+        """设置合约杠杆。Gate v4 规定参数为 query：
+        逐仓：leverage=N；全仓：leverage=0 + cross_leverage_limit=N。
+        """
         path = f"/futures/{self.cfg.settle}/positions/{self.cfg.contract}/leverage"
+        if cross:
+            params = {"leverage": "0", "cross_leverage_limit": str(int(leverage))}
+        else:
+            params = {"leverage": str(leverage)}
         try:
-            self._request("POST", path, params={"leverage": str(leverage)})
+            self._request("POST", path, params=params)
             return True
         except GateError as e:
             log.warning("设置杠杆失败(可能已是目标值): %s", e)
             return False
 
     # ---------------- 下单 ----------------
+
+    @staticmethod
+    def _norm_text(text: str) -> str:
+        """Gate 要求 text 以 t- 开头（自定义订单标识），否则 INVALID_PARAM_VALUE。"""
+        if not text.startswith("t-"):
+            text = "t-" + text
+        return text[:28]
 
     def place_limit_short(
         self, contracts: int, price: float, tif: str = _TIF_GTC, text: str = "hedge"
@@ -336,7 +350,7 @@ class GateAdapter:
             "size": size,
             "price": f"{price:.2f}",
             "tif": tif,
-            "text": text[:28],
+            "text": self._norm_text(text),
         }
         raw = self._request("POST", f"/futures/{self.cfg.settle}/orders", body=body)
         return self._parse_order(raw)
@@ -350,7 +364,7 @@ class GateAdapter:
             "size": int(abs(contracts)),
             "price": f"{price:.2f}",
             "tif": tif,
-            "text": text[:28],
+            "text": self._norm_text(text),
         }
         raw = self._request("POST", f"/futures/{self.cfg.settle}/orders", body=body)
         return self._parse_order(raw)
@@ -362,7 +376,7 @@ class GateAdapter:
             "size": -int(abs(contracts)),
             "price": "0",
             "tif": _TIF_IOC,
-            "text": text[:28],
+            "text": self._norm_text(text),
         }
         raw = self._request("POST", f"/futures/{self.cfg.settle}/orders", body=body)
         return self._parse_order(raw)
@@ -373,7 +387,7 @@ class GateAdapter:
             "size": int(abs(contracts)),
             "price": "0",
             "tif": _TIF_IOC,
-            "text": text[:28],
+            "text": self._norm_text(text),
         }
         raw = self._request("POST", f"/futures/{self.cfg.settle}/orders", body=body)
         return self._parse_order(raw)

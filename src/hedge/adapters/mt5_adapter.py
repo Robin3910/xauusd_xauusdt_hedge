@@ -147,6 +147,7 @@ class Mt5Adapter:
         self._connected = False
         self._spec: Mt5Spec | None = None
         self._last_error: tuple[int, str] | None = None
+        self._last_tick_ts: int = 0
         self.clock = ServerClock()
 
     # ---------------- 连接 ----------------
@@ -161,6 +162,12 @@ class Mt5Adapter:
                 kw["password"] = self.cfg.password
             if self.cfg.server:
                 kw["server"] = self.cfg.server
+
+            # 强制断掉可能残留的旧连接（IPC 死掉的连接 shutdown 不抛异常）
+            try:
+                mt5.shutdown()
+            except Exception:  # pragma: no cover
+                pass
 
             ok = mt5.initialize(**kw)
             if not ok:
@@ -188,7 +195,11 @@ class Mt5Adapter:
     def ensure_connected(self) -> bool:
         with self._lock:
             if self._connected:
-                return True
+                # 探测连接活性：IPC 通道死后标志仍是 True，需主动发现并重连
+                if mt5.terminal_info() is not None:
+                    return True
+                log.warning("MT5 连接探测失败（%s），自动重连", mt5.last_error())
+                self._connected = False
             return self.connect()
 
     def disconnect(self) -> None:
@@ -285,8 +296,11 @@ class Mt5Adapter:
                 self._last_error = mt5.last_error()
                 log.warning("symbol_info_tick 失败: %s", self._last_error)
                 return None
-            # 更新 broker 服务器时钟偏移（tick.time 是服务器时间，非 UTC）
-            self.clock.update(int(t.time), time.time())
+            # 仅在 tick 时间前进时才更新时钟偏移：休市/断流时旧 tick 反复返回，
+            # 若每次都更新偏移会把陈旧行情补偿成“新鲜”，绕过 stale 冻结
+            if int(t.time) != self._last_tick_ts:
+                self.clock.update(int(t.time), time.time())
+                self._last_tick_ts = int(t.time)
             # 注意：MT5 的 Tick 对象没有 spread 字段，点差由 bid/ask 推算
             spread_pts = 0
             if self._spec is not None and self._spec.point > 0:
@@ -318,7 +332,9 @@ class Mt5Adapter:
 
     # ---------------- 持仓 ----------------
 
-    def positions(self, symbol: str | None = None) -> list[Mt5Position]:
+    def positions(self, symbol: str | None = None, only_ours: bool = True) -> list[Mt5Position]:
+        """持仓列表。only_ours=True 时只返回本策略的持仓（magic 过滤），
+        避免用户手动仓位污染对账、成交确认与平仓逻辑。"""
         with self._lock:
             if not self.ensure_connected():
                 return []
@@ -331,12 +347,15 @@ class Mt5Adapter:
             out = []
             for p in arr:
                 d = p._asdict()
+                magic = int(d.get("magic", 0))
+                if only_ours and magic != self.cfg.magic:
+                    continue
                 out.append(
                     Mt5Position(
                         ticket=int(d["ticket"]), symbol=d["symbol"], volume=float(d["volume"]),
                         price_open=float(d["price_open"]), sl=float(d["sl"]), tp=float(d["tp"]),
                         profit=float(d["profit"]), comment=d.get("comment", ""),
-                        magic=int(d.get("magic", 0)),
+                        magic=magic,
                     )
                 )
             return out

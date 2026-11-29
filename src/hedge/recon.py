@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 
 from .adapters.gate_adapter import GateAdapter
@@ -84,6 +85,14 @@ class Reconciler:
                 f"实际 Gate {actual_gate_oz:.2f}OZ / MT5 {actual_mt5_oz:.2f}OZ，"
                 f"差 Gate {diff_gate:+.2f}OZ / MT5 {diff_mt5:+.2f}OZ"
             )
+            if not self.cfg.is_live and diff_gate <= 0 and diff_mt5 <= 0:
+                # paper 模式：交易是模拟的，本地虚拟持仓多于交易所是预期，
+                # 保留虚拟持仓，否则对账会把 paper 状态反复清零
+                log.info("[PAPER] 对账差异忽略（虚拟持仓多于交易所: Gate %+.2fOZ / MT5 %+.2fOZ）",
+                         diff_gate, diff_mt5)
+                res.ok = True
+                res.message = "paper 模式保留虚拟持仓"
+                return res
             log.error(msg)
             self.storage.log_event(
                 int(__import__("time").time()), "critical", "recon_drift", msg,
@@ -101,4 +110,40 @@ class Reconciler:
                 self.notifier.critical("持仓对账不一致", msg + "\n已按交易所实际持仓重建本地状态，请人工确认。")
         else:
             log.debug("对账一致 Gate %.2fOZ / MT5 %.2fOZ", actual_gate_oz, actual_mt5_oz)
+        self._check_orphan_orders()
         return res
+
+    def _check_orphan_orders(self) -> None:
+        """孤儿挂单检测：Gate 上存在「本地无记录」的系统挂单（text 以 t- 开头）。
+
+        来源：下单成功但引擎误判失败（如历史 201 响应 bug）会留下引擎
+        不再管理的订单，成交后即裸仓。live 模式下按配置自动撤单。
+        """
+        try:
+            open_orders = self.gate.get_open_orders()
+        except Exception as e:
+            log.warning("孤儿挂单检查：读取 Gate 挂单失败: %s", e)
+            return
+        if not open_orders:
+            return
+        known = self.storage.known_order_ids()
+        unknown_system = [o for o in open_orders if o.text.startswith("t-") and o.id not in known]
+        manual = [o for o in open_orders if not o.text.startswith("t-")]
+        if manual:
+            log.info("检测到 %d 条非系统挂单（text 无 t- 前缀，视为手动单，不处理）", len(manual))
+        for o in unknown_system:
+            msg = (
+                f"孤儿挂单！Gate 存在本地无记录的系统订单 id={o.id} "
+                f"{o.contract} size={o.size:.0f} @ {o.price:.2f}（text={o.text}）"
+            )
+            log.error(msg)
+            self.storage.log_event(
+                int(time.time()), "critical", "orphan_order", msg,
+                {"order_id": o.id, "size": o.size, "price": o.price},
+            )
+            if self.cfg.is_live and self.cfg.recon.auto_cancel_orphan_orders:
+                ok = self.gate.cancel_order(o.id)
+                log.info("孤儿挂单自动撤单 %s: %s", o.id, "成功" if ok else "失败")
+                msg += f"\n自动撤单：{'成功' if ok else '失败，请立即手动处理！'}"
+            if self.notifier:
+                self.notifier.critical("孤儿挂单检测", msg, dedup_key=f"orphan_{o.id}")

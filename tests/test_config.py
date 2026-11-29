@@ -56,11 +56,20 @@ def test_live_with_credentials_ok(cfg_path, tmp_path):
     assert cfg.is_live
 
 
-def test_rejects_high_leverage(cfg_path, tmp_path):
+def test_allows_high_leverage_with_warning(cfg_path, tmp_path):
+    # 高杠杆允许配置（全仓模式），实际杠杆由 hard_cap/权益 决定
     p = tmp_path / "c2.yaml"
-    text = cfg_path.read_text(encoding="utf-8").replace("gate_leverage: 2", "gate_leverage: 50")
+    text = cfg_path.read_text(encoding="utf-8").replace("gate_leverage: 2", "gate_leverage: 100")
     p.write_text(text, encoding="utf-8")
-    with pytest.raises(ValueError, match="leverage"):
+    cfg = load_config(p, _secrets(tmp_path))
+    assert cfg.sizing.gate_leverage == 100.0
+
+
+def test_rejects_negative_leverage(cfg_path, tmp_path):
+    p = tmp_path / "c2b.yaml"
+    text = cfg_path.read_text(encoding="utf-8").replace("gate_leverage: 2", "gate_leverage: 0")
+    p.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="gate_leverage"):
         load_config(p, _secrets(tmp_path))
 
 

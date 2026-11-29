@@ -11,6 +11,7 @@ import argparse
 import logging
 import signal
 import sys
+import time
 from pathlib import Path
 
 # Windows 控制台默认 GBK -> 强制 UTF-8，避免中文/符号输出崩溃
@@ -35,10 +36,22 @@ from hedge.storage import Storage  # noqa: E402
 def setup_logging(log_dir: str, level: str) -> None:
     log_path = Path(log_dir)
     log_path.mkdir(parents=True, exist_ok=True)
+    # Windows 上旧进程被强杀后日志句柄可能延迟释放，重试几次
+    fh = None
+    last_exc: Exception | None = None
+    for _ in range(5):
+        try:
+            fh = logging.FileHandler(log_path / "hedge.log", encoding="utf-8")
+            break
+        except PermissionError as e:
+            last_exc = e
+            time.sleep(1.0)
+    if fh is None:
+        raise last_exc  # type: ignore[misc]
     fmt = "%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s"
     handlers: list[logging.Handler] = [
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(log_path / "hedge.log", encoding="utf-8"),
+        fh,
     ]
     logging.basicConfig(level=getattr(logging, level.upper(), logging.INFO),
                         format=fmt, handlers=handlers, force=True)
@@ -63,6 +76,13 @@ def main() -> int:
         log.warning(
             "⚠ allow_market_order=true：taker 成本 6.27 USD/盎司 > 日内基差波动 std 3.2，"
             "使用市价单是负期望。建议保持 false。"
+        )
+    if cfg.sizing.gate_leverage > 5:
+        log.warning(
+            "⚠ gate_leverage=%sx（%s）：高杠杆下仓位规模由 hard_cap_notional_usd 决定，"
+            "实际杠杆 = 硬上限名义 / Gate 权益。请确保权益足以覆盖硬上限名义（建议实际杠杆 ≤ 4x），"
+            "否则金价单向波动会击穿 Gate 腿（MT5 腿的对冲收益在另一家券商，救不了 Gate 强平）。",
+            cfg.sizing.gate_leverage, cfg.gate.margin_mode,
         )
 
     notifier = Notifier(cfg)

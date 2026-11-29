@@ -39,13 +39,24 @@ class Mt5Tick:
 class Mt5Position:
     ticket: int
     symbol: str
-    volume: float        # 手数
+    volume: float        # 手数（恒为正，方向看 type）
     price_open: float
     sl: float = 0.0
     tp: float = 0.0
     profit: float = 0.0
     comment: str = ""
     magic: int = 0
+    # 0 = BUY, 1 = SELL。volume 恒为正，方向必须看这个字段。
+    # 双 MT5 方案里同一腿既可能有多单也可能有空单，必须区分。
+    type: int = 0
+
+    @property
+    def is_long(self) -> bool:
+        return self.type == 0
+
+    @property
+    def is_short(self) -> bool:
+        return self.type == 1
 
 
 @dataclass
@@ -355,7 +366,7 @@ class Mt5Adapter:
                         ticket=int(d["ticket"]), symbol=d["symbol"], volume=float(d["volume"]),
                         price_open=float(d["price_open"]), sl=float(d["sl"]), tp=float(d["tp"]),
                         profit=float(d["profit"]), comment=d.get("comment", ""),
-                        magic=magic,
+                        magic=magic, type=int(d.get("type", 0)),
                     )
                 )
             return out

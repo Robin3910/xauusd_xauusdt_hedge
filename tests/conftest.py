@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from hedge.adapters.gate_adapter import GateContractSpec  # noqa: E402
 from hedge.adapters.mt5_adapter import Mt5Spec  # noqa: E402
+from hedge.dual_strategy import DualStrategyConfigView  # noqa: E402
 from hedge.strategy import StrategyConfigView  # noqa: E402
 
 
@@ -44,6 +45,26 @@ def gate_spec() -> GateContractSpec:
 @pytest.fixture
 def strategy_cfg() -> StrategyConfigView:
     return StrategyConfigView(
+        k_z=2.0, k_dev=0.0, s_exec_min=0.0,
+        take_profit_usd=0.0, take_profit_z=0.5,
+        min_net_profit_usd=0.5, allow_short_only=True, max_tranches=5,
+    )
+
+
+@pytest.fixture
+def gc_spec() -> Mt5Spec:
+    """GC 腿规格（黄金期货，1 手 = 100 盎司）。"""
+    return Mt5Spec(
+        symbol="GC", digits=2, point=0.01,
+        trade_contract_size=100.0, volume_min=0.01, volume_max=50.0, volume_step=0.01,
+        trade_tick_value=1.0, trade_tick_size=0.01, spread=2, filling_mode=2,
+        swap_long=0.0, swap_short=0.0, swap_mode=0,
+    )
+
+
+@pytest.fixture
+def dual_strategy_cfg() -> DualStrategyConfigView:
+    return DualStrategyConfigView(
         k_z=2.0, k_dev=0.0, s_exec_min=0.0,
         take_profit_usd=0.0, take_profit_z=0.5,
         min_net_profit_usd=0.5, allow_short_only=True, max_tranches=5,

@@ -6,6 +6,42 @@
 
 mode: live            # live | paper  (paper = 只记意图不发单)
 
+# ---------------- 腿组合方案 ----------------
+legs:
+    # dual_mt5 = 双 MT5 终端对冲（GC 空 + XAUUSD 多），不使用 Gate
+    # gate_mt5 = 原方案（Gate 永续空 + MT5 XAUUSD 多）
+    mode: "dual_mt5"
+    # 两腿报价对齐容差（秒）：超过则冻结开仓
+    quote_align_tolerance_s: 3.0
+    # ---------------- 空腿：GC（做空）----------------
+    # terminal_path 指向 GC 终端的 terminal64.exe
+    short_leg:
+        name: "gc"
+        terminal_path: "C:\\mt5_gc\\terminal64.exe"   # ← 改成你的 GC 终端路径
+        symbol: "GC"                                   # ← 用 scripts/probe_symbols.py 探测后填写
+        login: null                                   # null = 用终端已登录的账号
+        password: null
+        server: null
+        timeout_ms: 60000
+        magic: 20261110
+        # 多终端共存时必须为 True（便携模式，终端数据目录独立）
+        portable: true
+        expect_swap_long: 0.0
+        swap_tolerance: 0.001
+    # ---------------- 多腿：XAUUSD（做多）----------------
+    long_leg:
+        name: "xauusd"
+        terminal_path: "C:\\mt5_xauusd\\terminal64.exe" # ← 改成你的 XAUUSD 终端路径
+        symbol: "XAUUSD"
+        login: null
+        password: null
+        server: null
+        timeout_ms: 60000
+        magic: 20261109
+        portable: true
+        expect_swap_long: 0.0
+        swap_tolerance: 0.001
+
 # ---------------- 交易所 ----------------
 mt5:
   terminal_path: "C:\\mt5_3\\terminal64.exe"   # VPS 上需改成实际路径
@@ -56,6 +92,11 @@ sizing:
   mt5_margin_util: 0.5
   # 额外保证金缓冲（对浮亏与点差扩大的安全垫）
   margin_buffer: 0.3
+  # --- 双 MT5 方案（dual_mt5）专用 ---
+  # 每条腿的 MT5 free margin 利用率（两条腿各自独立计算）
+  leg_margin_util: 0.5
+  # 双腿名义不超过硬上限的比例（留安全余量用 0.8 表示只用 80%）
+  dual_cap_ratio: 1.0
 
 # ---------------- 入场信号（MA 偏离） ----------------
 signal:
@@ -63,7 +104,9 @@ signal:
   window_bars: 200
   bar_seconds: 900
   # 指标预热：启动时用历史基差 bar 灌满滚动窗口（空字符串 = 不预热，需等 50 小时）
-  seed_path: "data/basis_15m_clean.json"
+  # ⚠ 双 MT5 方案必须留空：data/basis_15m_clean.json 是 Gate 口径，
+  #   与 (GC_mid − XAUUSD_mid) 口径不一致，混用会让 z-score 基准错乱。
+  seed_path: ""
   # z-score 阈值
   k_z: 2.0
   # 绝对偏离下限 (USD/盎司)。0 = 暂不启用

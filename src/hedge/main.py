@@ -27,7 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hedge.adapters.gate_adapter import GateAdapter  # noqa: E402
 from hedge.adapters.mt5_adapter import Mt5Adapter  # noqa: E402
+from hedge.adapters.remote_mt5 import RemoteMt5Client  # noqa: E402
 from hedge.config import load_config  # noqa: E402
+from hedge.dual_engine import DualHedgeEngine  # noqa: E402
 from hedge.engine import HedgeEngine  # noqa: E402
 from hedge.monitor import Notifier  # noqa: E402
 from hedge.storage import Storage  # noqa: E402
@@ -77,7 +79,7 @@ def main() -> int:
             "⚠ allow_market_order=true：taker 成本 6.27 USD/盎司 > 日内基差波动 std 3.2，"
             "使用市价单是负期望。建议保持 false。"
         )
-    if cfg.sizing.gate_leverage > 5:
+    if cfg.sizing.gate_leverage > 5 and not cfg.legs.is_dual:
         log.warning(
             "⚠ gate_leverage=%sx（%s）：高杠杆下仓位规模由 hard_cap_notional_usd 决定，"
             "实际杠杆 = 硬上限名义 / Gate 权益。请确保权益足以覆盖硬上限名义（建议实际杠杆 ≤ 4x），"
@@ -95,7 +97,21 @@ def main() -> int:
     gate = GateAdapter(cfg.gate)
     storage = Storage(cfg.abspath(cfg.runtime.db_path))
 
-    engine = HedgeEngine(cfg, mt5, gate, storage, notifier)
+    if cfg.legs.is_dual:
+        # ---- 双 MT5 方案：一个终端做空 GC，一个终端做多 XAUUSD ----
+        log.info(
+            "模式=dual_mt5 空腿 %s@%s / 多腿 %s@%s",
+            cfg.legs.short_leg.symbol, cfg.legs.short_leg.terminal_path,
+            cfg.legs.long_leg.symbol, cfg.legs.long_leg.terminal_path,
+        )
+        short_client = RemoteMt5Client(cfg.legs.short_leg, name="空腿/" + cfg.legs.short_leg.name)
+        long_client = RemoteMt5Client(cfg.legs.long_leg, name="多腿/" + cfg.legs.long_leg.name)
+        engine = DualHedgeEngine(cfg, short_client, long_client, storage, notifier)
+    else:
+        # ---- 原方案：Gate 永续空 + MT5 XAUUSD 多 ----
+        log.info("模式=gate_mt5 Gate %s + MT5 %s", cfg.gate.contract, cfg.mt5.symbol)
+        engine = HedgeEngine(cfg, mt5, gate, storage, notifier)
+
     if not engine.start():
         log.error("启动失败")
         storage.close()

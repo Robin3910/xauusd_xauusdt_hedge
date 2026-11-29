@@ -103,6 +103,18 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
+# 双 MT5 方案（dual_mt5）在 positions 表上追加的列。
+# 与 gate_mt5 方案并存，共用同一张表但互不干扰（各自读写自己的列）。
+DUAL_COLUMNS = """
+    short_oz REAL DEFAULT 0,
+    long_oz REAL DEFAULT 0,
+    avg_entry_s_signal REAL DEFAULT 0,
+    avg_short_price REAL DEFAULT 0,
+    avg_long_price REAL DEFAULT 0,
+    dual_realized_pnl REAL DEFAULT 0,
+    dual_cost REAL DEFAULT 0
+"""
+
 
 class Storage:
     def __init__(self, db_path: str | Path):
@@ -115,7 +127,22 @@ class Storage:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
+            self._ensure_dual_columns()
             self._conn.commit()
+
+    def _ensure_dual_columns(self) -> None:
+        """给已有的 positions 表补上双 MT5 方案的列（幂等）。"""
+        rows = self._conn.execute("PRAGMA table_info(positions)").fetchall()
+        existing = {str(r["name"]) for r in rows}
+        for line in DUAL_COLUMNS.strip().splitlines():
+            line = line.strip().rstrip(",")
+            if not line:
+                continue
+            col = line.split()[0]
+            if col in existing:
+                continue
+            self._conn.execute(f"ALTER TABLE positions ADD COLUMN {line}")
+            log.info("positions 表新增列: %s", col)
 
     def close(self) -> None:
         with self._lock:
@@ -153,6 +180,62 @@ class Storage:
         with self._lock:
             self._conn.execute("DELETE FROM positions")
             self._conn.commit()
+
+    # ---------------- 双 MT5 仓位 ----------------
+
+    def get_dual_position(self) -> dict[str, Any]:
+        """读取双 MT5 方案的仓位。"""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM positions WHERE id = 1").fetchone()
+        if row is None:
+            return {
+                "short_oz": 0.0, "long_oz": 0.0, "avg_entry_s_signal": 0.0,
+                "avg_short_price": 0.0, "avg_long_price": 0.0,
+                "dual_realized_pnl": 0.0, "dual_cost": 0.0,
+                "opened_at": 0, "updated_at": 0,
+            }
+        d = dict(row)
+        return {
+            "short_oz": float(d.get("short_oz") or 0.0),
+            "long_oz": float(d.get("long_oz") or 0.0),
+            "avg_entry_s_signal": float(d.get("avg_entry_s_signal") or 0.0),
+            "avg_short_price": float(d.get("avg_short_price") or 0.0),
+            "avg_long_price": float(d.get("avg_long_price") or 0.0),
+            "dual_realized_pnl": float(d.get("dual_realized_pnl") or 0.0),
+            "dual_cost": float(d.get("dual_cost") or 0.0),
+            "opened_at": int(d.get("opened_at") or 0),
+            "updated_at": int(d.get("updated_at") or 0),
+        }
+
+    def update_dual_position(self, **fields: Any) -> None:
+        """更新双 MT5 仓位。只允许写双 MT5 方案的列 + opened_at/updated_at。"""
+        allowed = {
+            "short_oz", "long_oz", "avg_entry_s_signal",
+            "avg_short_price", "avg_long_price",
+            "dual_realized_pnl", "dual_cost", "opened_at", "updated_at",
+        }
+        fields = {k: v for k, v in fields.items() if k in allowed}
+        if not fields:
+            return
+        col_names = ", ".join(fields.keys())
+        placeholders = ", ".join("?" * len(fields))
+        set_clause = ", ".join(f"{k} = excluded.{k}" for k in fields)
+        vals = list(fields.values())
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO positions (id, {col_names}) VALUES (1, {placeholders}) "
+                f"ON CONFLICT(id) DO UPDATE SET {set_clause}",
+                vals,
+            )
+            self._conn.commit()
+
+    def reset_dual_position(self) -> None:
+        """清空双 MT5 仓位（保留 gate_mt5 方案的列不动）。"""
+        self.update_dual_position(
+            short_oz=0.0, long_oz=0.0, avg_entry_s_signal=0.0,
+            avg_short_price=0.0, avg_long_price=0.0,
+            dual_realized_pnl=0.0, dual_cost=0.0, updated_at=0,
+        )
 
     def known_order_ids(self) -> set[str]:
         """本地 tranches 记录过的交易所订单 id（用于孤儿挂单检测）。"""

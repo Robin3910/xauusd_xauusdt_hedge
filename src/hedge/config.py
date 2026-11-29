@@ -37,6 +37,82 @@ class MT5Config(BaseModel):
         return v.upper()
 
 
+class LegConfig(BaseModel):
+    """单条 MT5 腿的配置（一个终端 + 一个品种 + 一个账号）。
+
+    双 MT5 方案里两条腿各占一个终端：short_leg 做空（GC），
+    long_leg 做多（XAUUSD）。
+    """
+
+    name: str = "leg"
+    terminal_path: str = ""
+    symbol: str = ""
+    login: int | None = None
+    password: str | None = None
+    server: str | None = None
+    timeout_ms: int = 60_000
+    magic: int = 20261109
+    # portable=True 时终端以便携模式启动（多终端共存时必须为 True）
+    portable: bool = False
+    expect_swap_long: float = 0.0
+    swap_tolerance: float = 0.001
+
+    @field_validator("symbol")
+    @classmethod
+    def _upper(cls, v: str) -> str:
+        # MT5 symbol 大小写敏感，统一大写（实测小写 xauusd 返回 None）
+        return v.upper()
+
+    @model_validator(mode="after")
+    def _check(self) -> "LegConfig":
+        if not self.symbol:
+            raise ValueError("symbol 不能为空（MT5 品种名大小写敏感）")
+        return self
+
+
+class LegsConfig(BaseModel):
+    """双腿配置。mode 决定走哪条腿组合方案。
+
+    - dual_mt5 : 两个 MT5 终端对冲（GC 空 + XAUUSD 多），不再使用 Gate
+    - gate_mt5 : 原方案（Gate 永续空 + MT5 XAUUSD 多）
+    """
+
+    # 默认走原方案（gate_mt5），保持向后兼容；
+    # 要用双 MT5 方案需在 config 里显式设置 legs.mode = dual_mt5
+    mode: str = "gate_mt5"
+    # 做空的腿（GC）
+    short_leg: LegConfig = Field(
+        default_factory=lambda: LegConfig(name="gc", symbol="GC", magic=20261110)
+    )
+    # 做多的腿（XAUUSD）
+    long_leg: LegConfig = Field(
+        default_factory=lambda: LegConfig(name="xauusd", symbol="XAUUSD", magic=20261109)
+    )
+    # 两腿报价对齐容差（秒）：超过则视为报价不一致，冻结开仓
+    quote_align_tolerance_s: float = 3.0
+
+    @model_validator(mode="after")
+    def _check(self) -> "LegsConfig":
+        if self.mode not in ("dual_mt5", "gate_mt5"):
+            raise ValueError("legs.mode 只能是 dual_mt5/gate_mt5")
+        if self.mode == "dual_mt5":
+            if not self.short_leg.terminal_path:
+                raise ValueError(
+                    "legs.short_leg.terminal_path 未配置（双 MT5 方案需要两个终端路径）"
+                )
+            if not self.long_leg.terminal_path:
+                raise ValueError(
+                    "legs.long_leg.terminal_path 未配置（双 MT5 方案需要两个终端路径）"
+                )
+            if self.short_leg.symbol == self.long_leg.symbol:
+                raise ValueError("两条腿的 symbol 不能相同")
+        return self
+
+    @property
+    def is_dual(self) -> bool:
+        return self.mode == "dual_mt5"
+
+
 class GateConfig(BaseModel):
     settle: str = "usdt"
     contract: str = "XAU_USDT"
@@ -84,6 +160,11 @@ class SizingConfig(BaseModel):
     gate_max_actual_leverage: float = 4.0
     mt5_margin_util: float = 0.5
     margin_buffer: float = 0.3
+    # --- 双 MT5 方案（dual_mt5）专用 ---
+    # 每条腿的 MT5 free margin 利用率（两条腿各自独立计算）
+    leg_margin_util: float = 0.5
+    # 双腿名义不允许超过的比例（相对 hard_cap），留出安全余量
+    dual_cap_ratio: float = 1.0
 
 
 class SignalConfig(BaseModel):
@@ -178,6 +259,7 @@ class AppConfig(BaseModel):
     mode: str = "paper"
     mt5: MT5Config = Field(default_factory=MT5Config)
     gate: GateConfig = Field(default_factory=GateConfig)
+    legs: LegsConfig = Field(default_factory=LegsConfig)
     sizing: SizingConfig = Field(default_factory=SizingConfig)
     signal: SignalConfig = Field(default_factory=SignalConfig)
     exit: ExitConfig = Field(default_factory=ExitConfig)
@@ -249,6 +331,21 @@ def load_config(
         "WECOM_WEBHOOK", raw["notify"].get("wecom_webhook", "")
     )
 
+    # 双 MT5 方案的腿凭证：SECRETS 优先于 yaml
+    raw.setdefault("legs", {})
+    for leg_key, prefix in (("short_leg", "SHORT_LEG"), ("long_leg", "LONG_LEG")):
+        leg = raw["legs"].get(leg_key)
+        if not isinstance(leg, dict):
+            continue
+        for key, env in (
+            ("login", f"{prefix}_LOGIN"),
+            ("password", f"{prefix}_PASSWORD"),
+            ("server", f"{prefix}_SERVER"),
+        ):
+            val = secrets.get(env)
+            if val:
+                leg[key] = int(val) if key == "login" else val
+
     if mode_override:
         raw["mode"] = mode_override
 
@@ -261,8 +358,14 @@ def _validate(cfg: AppConfig) -> None:
     if cfg.mode not in ("live", "paper"):
         raise ValueError(f"mode 只能是 live/paper，当前 {cfg.mode!r}")
     if cfg.is_live:
-        if not cfg.gate.has_credentials:
-            raise ValueError("live 模式必须提供 Gate API key/secret（config/secrets.env）")
+        if cfg.legs.is_dual:
+            # 双 MT5 方案不需要 Gate 凭证
+            for leg in (cfg.legs.short_leg, cfg.legs.long_leg):
+                if not leg.terminal_path:
+                    raise ValueError(f"live 模式必须配置 legs 终端路径（{leg.name}）")
+        else:
+            if not cfg.gate.has_credentials:
+                raise ValueError("live 模式必须提供 Gate API key/secret（config/secrets.env）")
         if not cfg.notify.wecom_webhook:
             # 告警缺失不应阻断交易，但必须在启动日志里明确警告
             pass

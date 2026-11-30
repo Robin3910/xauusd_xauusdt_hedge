@@ -148,7 +148,7 @@ class DualHedgeEngine:
         if not p.exists():
             log.warning("信号预热文件不存在: %s，窗口从零开始", p)
             return
-        if "basis_15m" in seed_path:
+        if "basis_15m_clean" in seed_path:
             log.warning(
                 "⚠ seed_path=%s 是 Gate 口径的历史基差，与双 MT5 口径不一致，"
                 "已跳过预热。如需预热请提供双 MT5 口径的历史数据文件。", seed_path,

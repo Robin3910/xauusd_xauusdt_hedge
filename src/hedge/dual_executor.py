@@ -80,17 +80,20 @@ class DualExecutor:
     # ---------------- 价格工具 ----------------
 
     def _short_price(self, quote: DualQuote) -> float:
-        """做空腿挂单价：挂在 bid 上（卖方能成交的最优价）。"""
-        return round(quote.short_bid, self.short_spec.digits)
+        """做空腿挂单价：挂在 bid 上方 1 tick。
+
+        SELL_LIMIT 必须严格高于当前 bid 才合法（retcode 10015 否则）。
+        """
+        tick = self.short_spec.trade_tick_size or self.short_spec.point or 0.01
+        return round(quote.short_bid + tick, self.short_spec.digits)
 
     def _long_price(self, quote: DualQuote) -> float:
-        """做多腿挂单价：挂在 ask 上。"""
-        return round(quote.long_ask, self.long_spec.digits)
+        """做多腿挂单价：挂在 ask 下方 1 tick。
 
-    def _offset_price(self, base: float, offset_ticks: int, digits: int) -> float:
-        """按 tick 偏移挂单。负数=往更差方向（更容易成交），正数=往更好方向。"""
-        tick_size = self.short_spec.trade_tick_size or self.short_spec.point or 0.01
-        return round(base + offset_ticks * tick_size, digits)
+        BUY_LIMIT 必须严格低于当前 ask 才合法（retcode 10015 否则）。
+        """
+        tick = self.long_spec.trade_tick_size or self.long_spec.point or 0.01
+        return round(quote.long_ask - tick, self.long_spec.digits)
 
     # ---------------- 单腿执行 ----------------
 
@@ -114,6 +117,17 @@ class DualExecutor:
                 )
             log.info("[PAPER] %s %s %.4f 手 @ %.2f", leg_name, side, lots, price)
             return LegResult(True, True, price, lots)
+
+        # 用最新 tick 重新定价：策略快照可能已过期 1 秒以上，黄金行情
+        # 每秒跳动多个 tick，旧价极易落在非法区间（买单≥ask / 卖单≤bid）导致 10015。
+        # 挂 spread 内 1 tick：价格始终合法，等市场触及成交（maker）。
+        fresh = client.tick()
+        if fresh is not None and fresh.bid > 0 and fresh.ask > 0:
+            tick_size = spec.trade_tick_size or spec.point or 0.01
+            if side == "buy":
+                price = round(fresh.ask - tick_size, spec.digits)
+            else:
+                price = round(fresh.bid + tick_size, spec.digits)
 
         ok, msg, retcode = client.order_send(
             spec.symbol, side, lots, price=price, comment=kind, limit=True,

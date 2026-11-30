@@ -17,8 +17,8 @@ legs:
     # terminal_path 指向 GC 终端的 terminal64.exe
     short_leg:
         name: "gc"
-        terminal_path: "C:\\mt5_gc\\terminal64.exe"   # ← 改成你的 GC 终端路径
-        symbol: "GC"                                   # ← 用 scripts/probe_symbols.py 探测后填写
+        terminal_path: "C:\\mt5\\terminal64.exe"       # IC Markets（GC 空腿）
+        symbol: "GCG27_CFD"                            # Gold Futures Feb 2027
         login: null                                   # null = 用终端已登录的账号
         password: null
         server: null
@@ -31,7 +31,7 @@ legs:
     # ---------------- 多腿：XAUUSD（做多）----------------
     long_leg:
         name: "xauusd"
-        terminal_path: "C:\\mt5_xauusd\\terminal64.exe" # ← 改成你的 XAUUSD 终端路径
+        terminal_path: "C:\\mt5_3\\terminal64.exe"     # GTC Global（XAUUSD 多腿）
         symbol: "XAUUSD"
         login: null
         password: null
@@ -104,9 +104,9 @@ signal:
   window_bars: 200
   bar_seconds: 900
   # 指标预热：启动时用历史基差 bar 灌满滚动窗口（空字符串 = 不预热，需等 50 小时）
-  # ⚠ 双 MT5 方案必须留空：data/basis_15m_clean.json 是 Gate 口径，
-  #   与 (GC_mid − XAUUSD_mid) 口径不一致，混用会让 z-score 基准错乱。
-  seed_path: ""
+  # 双 MT5 方案：用 scripts/build_dual_seed.py 从两个终端拉历史 bar 生成
+  # data/dual_basis_15m.json（GC_mid − XAUUSD_mid 口径），可随时重新生成。
+  seed_path: "data/dual_basis_15m.json"
   # z-score 阈值
   k_z: 2.0
   # 绝对偏离下限 (USD/盎司)。0 = 暂不启用

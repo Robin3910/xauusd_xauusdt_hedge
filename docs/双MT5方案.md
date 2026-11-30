@@ -42,7 +42,7 @@
 | 手续费 | Gate maker 返佣 −0.0075% | 无交易所手续费，成本只有两边点差 |
 | 出场依据 | 价差收敛 **+** 费率累积 | **仅**价差收敛 |
 | 方向 | 只做空永续 + 做多现货 | **只做空 GC + 买 XAUUSD**（同向，沿用原思路） |
-| 预热数据 | `data/basis_15m_clean.json`（Gate 口径） | **不可用**，需从零攒满窗口 |
+| 预热数据 | `data/basis_15m_clean.json`（Gate 口径） | 用 `scripts/build_dual_seed.py` 从两个终端拉历史 bar 生成 `data/dual_basis_15m.json` 预热 |
 
 > ⚠️ **口径警告**：`data/basis_15m_clean.json` 是 Gate 口径的历史基差，
 > 与 `GC_mid − XAUUSD_mid` 完全不同，混用会让 z-score 基准彻底错乱。
@@ -241,8 +241,15 @@ tests/
 
 ### 7.3 z-score 一直不 ready
 
-双 MT5 方案不预热，需要真实攒满 `signal.window_bars` 根 15 分钟 bar
-（默认 200 根 ≈ 50 小时）。这是**预期行为**，不是 bug。
+默认用 `data/dual_basis_15m.json` 预热（`signal.seed_path`），启动即满窗口。
+若文件过期或两腿数据缺失导致窗口不满，重新生成：
+
+```bat
+python scripts\build_dual_seed.py --bars 320
+```
+
+它会从两个终端拉最近 15 分钟 bar，换算 UTC 对齐后写回预热文件。
+两腿任一时区偏移不是 15 分钟的整倍数时会错位——正常 broker 都是整小时/半小时，无此问题。
 
 ### 7.4 一直不建仓
 

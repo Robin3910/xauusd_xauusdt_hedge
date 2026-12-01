@@ -97,7 +97,7 @@ class DualExecutor:
 
     # ---------------- 单腿执行 ----------------
 
-    def _place_limit(
+    def _place_entry(
         self,
         client: RemoteMt5Client,
         spec: Mt5Spec,
@@ -108,7 +108,13 @@ class DualExecutor:
         leg_name: str,
         kind: str,
     ) -> LegResult:
-        """挂限价单并等待成交（最多 limit_ttl_s）。"""
+        """按配置的入场方式下单并等待成交（最多 limit_ttl_s）。
+
+        entry_style=market：信号触发即市价成交，用最新 tick 定价 + deviation
+        吸收滑点，成败立见（10004/10021 重新报价时取最新行情重试）。
+        entry_style=limit：挂限价单 maker 成交（挂 spread 内 1 tick），
+        10015 时取最新行情重挂。
+        """
         if not self.is_live:
             if tranche_id:
                 self.storage.update_tranche(
@@ -118,29 +124,53 @@ class DualExecutor:
             log.info("[PAPER] %s %s %.4f 手 @ %.2f", leg_name, side, lots, price)
             return LegResult(True, True, price, lots)
 
-        # 用最新 tick 重新定价：策略快照可能已过期 1 秒以上，黄金行情
-        # 每秒跳动多个 tick，旧价极易落在非法区间（买单≥ask / 卖单≤bid）导致 10015。
-        # 挂 spread 内 1 tick：价格始终合法，等市场触及成交（maker）。
-        fresh = client.tick()
-        if fresh is not None and fresh.bid > 0 and fresh.ask > 0:
-            tick_size = spec.trade_tick_size or spec.point or 0.01
-            if side == "buy":
-                price = round(fresh.ask - tick_size, spec.digits)
-            else:
-                price = round(fresh.bid + tick_size, spec.digits)
+        entry_style = str(getattr(self.cfg.execution, "entry_style", "limit")).lower()
+        is_market = entry_style == "market"
 
-        ok, msg, retcode = client.order_send(
-            spec.symbol, side, lots, price=price, comment=kind, limit=True,
-        )
+        # 用最新 tick 定价：策略快照可能已过期 1 秒以上，黄金行情每秒跳动多个 tick。
+        # - market：挂 3 tick 激进价 + deviation 兜底，保证立即成交
+        # - limit：挂 spread 内 1 tick（买单严格低于 ask / 卖单严格高于 bid，否则 10015）
+        # 下单瞬间行情若继续跳动导致被拒（10015 / 10004 / 10021），取最新行情重发。
+        ok, msg, retcode = False, "", -1
+        fresh = None
+        for attempt in range(4):
+            fresh = client.tick()
+            if fresh is not None and fresh.bid > 0 and fresh.ask > 0:
+                tick_size = spec.trade_tick_size or spec.point or 0.01
+                if is_market:
+                    # 激进价：买挂 ask+3 tick，卖挂 bid-3 tick，立即成交
+                    if side == "buy":
+                        price = round(fresh.ask + 3 * tick_size, spec.digits)
+                    else:
+                        price = round(fresh.bid - 3 * tick_size, spec.digits)
+                else:
+                    if side == "buy":
+                        price = round(fresh.ask - tick_size, spec.digits)
+                    else:
+                        price = round(fresh.bid + tick_size, spec.digits)
+            ok, msg, retcode = client.order_send(
+                spec.symbol, side, lots, price=price, comment=kind,
+                limit=not is_market, deviation=30 if is_market else 20,
+            )
+            if ok:
+                break
+            retryable = {10004, 10015, 10021}  # 重新报价 / 无效价格 / 无价格
+            if retcode not in retryable:
+                break
+            log.warning(
+                "[%s] %s单 %s (retcode=%s)，取最新行情重发 %d/4 @ %.2f (bid=%.2f ask=%.2f)",
+                leg_name, "市价" if is_market else "挂", msg, retcode, attempt + 1,
+                price, fresh.bid if fresh else -1.0, fresh.ask if fresh else -1.0,
+            )
         if not ok:
-            log.error("[%s] 挂单失败: %s (retcode=%s)", leg_name, msg, retcode)
+            log.error("[%s] 下单失败: %s (retcode=%s)", leg_name, msg, retcode)
             return LegResult(False, False, error=f"{msg} rc={retcode}")
 
         if tranche_id:
             self.storage.update_tranche(
                 tranche_id, status="sent", sent_ts=now_ts(), limit_price=price
             )
-        log.info("[%s] 挂限价单 %s %.4f 手 @ %.2f", leg_name, side, lots, price)
+        log.info("[%s] 下单(%s) %s %.4f 手 @ %.2f", leg_name, entry_style, side, lots, price)
 
         deadline = time.time() + self.cfg.execution.limit_ttl_s
         while time.time() < deadline:
@@ -240,7 +270,7 @@ class DualExecutor:
         )
 
         # 2. 做多腿（XAUUSD 买单）
-        long_res = self._place_limit(
+        long_res = self._place_entry(
             self.long, self.long_spec, "buy", long_lots, long_price,
             long_tid, "多腿/XAUUSD", "hedge_long",
         )
@@ -253,7 +283,7 @@ class DualExecutor:
             return TrancheResult(False, oz, long_leg=long_res, error="多腿未成交，本份放弃")
 
         # 3. 做空腿（GC 卖单）
-        short_res = self._place_limit(
+        short_res = self._place_entry(
             self.short, self.short_spec, "sell", short_lots, short_price,
             short_tid, "空腿/GC", "hedge_short",
         )

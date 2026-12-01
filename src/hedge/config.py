@@ -214,6 +214,9 @@ class ExecutionConfig(BaseModel):
     allow_market_order: bool = False
     max_chase_ticks: int = 5
     max_leg_exposure_ratio: float = 0.05
+    # 双 MT5 入场方式：market = 信号触发即市价成交（吃点差但确定性高）
+    # limit = 限价挂单 maker 成交（可能挂不上/被 10015 拒，快行情下失败率高）
+    entry_style: str = "limit"
 
 
 class RiskConfig(BaseModel):

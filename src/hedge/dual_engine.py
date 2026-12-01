@@ -528,8 +528,8 @@ class DualHedgeEngine:
             return
 
         log.info(
-            "准备建仓：总 %.2f OZ（%.2f USD）拆 %d 份，空腿 free %.2f，多腿 free %.2f",
-            sum(chunks), notional, len(chunks),
+            "准备建仓：z=%+.2f dev=%+.3f S=%+.3f 总 %.2f OZ（%.2f USD）拆 %d 份，空腿 free %.2f，多腿 free %.2f",
+            sig.z, sig.dev, sig.s_signal, sum(chunks), notional, len(chunks),
             short_acct.margin_free, long_acct.margin_free,
         )
         if self.notifier:
